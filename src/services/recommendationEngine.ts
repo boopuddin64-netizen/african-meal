@@ -6,10 +6,8 @@ import {
   ScoredRecommendation, 
   MealPeriod 
 } from '../types';
+import { getDistanceToRestaurant } from './locationService';
 
-/**
- * Determine the active meal period based on given hour (0-23)
- */
 export function getCurrentMealPeriod(currentHour: number = new Date().getHours()): MealPeriod {
   if (currentHour >= 6 && currentHour < 11) return 'breakfast';
   if (currentHour >= 11 && currentHour < 16) return 'lunch';
@@ -58,16 +56,13 @@ export function getGreetingForPeriod(period: MealPeriod): { greeting: string; su
   }
 }
 
-/**
- * 5-Layer Hybrid Recommendation Engine
- */
 export function computeRecommendations({
   meals,
   restaurants,
   userProfile,
   currentLocation,
   activeMealPeriod,
-  maxDistanceKm = 10,
+  maxDistanceKm = 15,
   skipCount = 0,
   count = 3
 }: {
@@ -93,37 +88,40 @@ export function computeRecommendations({
     const restaurant = restaurantMap.get(meal.restaurantId);
     if (!restaurant) continue;
 
-    // --- LAYER 1: Hard Constraints ---
-    // 1. City / Geo Matching
+    // --- LAYER 1: Hard Constraints & Operational State ---
+    // 1. City Matching
     if (restaurant.city !== currentLocation.city) {
-      continue; // Not in the active city / location area
+      continue;
     }
 
-    // 2. Operational state (Listed ≠ Available)
-    if (!restaurant.isOpen || !meal.isAvailable) {
+    // 2. Real Operational State (open + accepting orders + meal available)
+    const isRestaurantOpen = restaurant.isOpen && (restaurant.status === undefined || restaurant.status === 'open' || restaurant.status === 'busy');
+    const isAccepting = restaurant.acceptingOrders !== false;
+    
+    if (!isRestaurantOpen || !isAccepting || !meal.isAvailable) {
       continue;
     }
 
     // 3. Safety Layer: Hard Allergen Exclusion
-    const userAllergies = userProfile.safety.allergies || [];
+    const userAllergies = userProfile.safety?.allergies || [];
     let safetyViolation = false;
     let safetyWarning = '';
 
     for (const allergen of userAllergies) {
-      if (meal.allergens.includes(allergen)) {
+      if (meal.allergens?.includes(allergen)) {
         safetyViolation = true;
-        safetyWarning = `Contains ${allergen} (Safety Alert)`;
+        safetyWarning = `Contains declared allergen: ${allergen}`;
         break;
       }
     }
 
     // Strict safety rejection: Unsafe meals MUST NOT enter recommendations
-    if (safetyViolation && userProfile.safety.strictSafetyEnforcement) {
+    if (safetyViolation && userProfile.safety?.strictSafetyEnforcement) {
       continue;
     }
 
-    // Calculate effective distance
-    const distanceKm = Number((meal.distanceKmDefault * currentLocation.distanceMultiplier).toFixed(1));
+    // Calculate real Haversine geospatial distance in km
+    const distanceKm = getDistanceToRestaurant(currentLocation, restaurant.coordinates, restaurant.city);
     if (distanceKm > maxDistanceKm) {
       continue;
     }
@@ -131,90 +129,68 @@ export function computeRecommendations({
     // --- LAYER 2: Explicit Preference Scoring ---
     let explicitScore = 0;
 
-    // Explicit cuisine match
-    if (userProfile.preferences.explicitCuisines.includes(meal.cuisine)) {
+    if (userProfile.preferences?.explicitCuisines?.includes(meal.cuisine)) {
       explicitScore += 30;
     }
 
-    // Favorite meals explicitly saved
-    if (userProfile.preferences.favoriteMeals?.includes(meal.id)) {
+    if (userProfile.preferences?.favoriteMeals?.includes(meal.id)) {
       explicitScore += 25;
     }
 
-    // Spice preference match
-    if (meal.spiceLevel === userProfile.preferences.preferredSpiceLevel) {
+    if (meal.spiceLevel === userProfile.preferences?.preferredSpiceLevel) {
       explicitScore += 15;
-    } else if (
-      (userProfile.preferences.preferredSpiceLevel === 'hot' && meal.spiceLevel === 'medium') ||
-      (userProfile.preferences.preferredSpiceLevel === 'medium' && meal.spiceLevel === 'hot')
-    ) {
-      explicitScore += 8;
     }
 
     // Disliked ingredients penalty
-    const hasDisliked = meal.ingredients.some(ing => 
-      userProfile.preferences.dislikedIngredients?.some(dis => ing.toLowerCase().includes(dis.toLowerCase()))
+    const hasDisliked = meal.ingredients?.some(ing => 
+      userProfile.preferences?.dislikedIngredients?.some(dis => ing.toLowerCase().includes(dis.toLowerCase()))
     );
     if (hasDisliked) {
       explicitScore -= 40;
     }
 
-    // Dietary flags (Halal, Vegetarian, Pescatarian)
-    const matchesDiet = userProfile.preferences.dietaryFlags.every(flag => 
-      meal.dietaryFlags.includes(flag)
+    // Dietary flags
+    const matchesDiet = userProfile.preferences?.dietaryFlags?.every(flag => 
+      meal.dietaryFlags?.includes(flag)
     );
-    if (matchesDiet && userProfile.preferences.dietaryFlags.length > 0) {
+    if (matchesDiet && (userProfile.preferences?.dietaryFlags?.length || 0) > 0) {
       explicitScore += 20;
     }
 
-    // --- LAYER 3: Behavioral History & Feedback Signals ---
+    // --- LAYER 3: Behavioral History & Rejection Learning ---
     let behaviorScore = 0;
 
-    // Previous orders
-    const orderRecord = userProfile.behavior.orderedMealIds?.find(o => o.mealId === meal.id);
+    const orderRecord = userProfile.behavior?.orderedMealIds?.find(o => o.mealId === meal.id);
     if (orderRecord) {
-      behaviorScore += Math.min(25, orderRecord.count * 8); // Repeated orders = positive signal
+      behaviorScore += Math.min(25, orderRecord.count * 8);
     }
 
-    // Ratings history
-    const ratingRecord = userProfile.behavior.ratedMeals?.find(r => r.mealId === meal.id);
+    const ratingRecord = userProfile.behavior?.ratedMeals?.find(r => r.mealId === meal.id);
     if (ratingRecord) {
-      if (ratingRecord.rating >= 4.5) {
-        behaviorScore += 30;
-      } else if (ratingRecord.rating <= 2.5) {
-        behaviorScore -= 45; // Significant reduction for poor rating
-      }
+      if (ratingRecord.rating >= 4.5) behaviorScore += 30;
+      else if (ratingRecord.rating <= 2.5) behaviorScore -= 45;
     }
 
-    // Rejection penalty (decaying)
-    const rejectionRecord = userProfile.behavior.rejectedMealIds?.find(r => r.mealId === meal.id);
+    // Rejection penalty (reduces rank, does NOT permanently blacklist)
+    const rejectionRecord = userProfile.behavior?.rejectedMealIds?.find(r => r.mealId === meal.id);
     if (rejectionRecord) {
-      behaviorScore -= 20; // Reduced ranking confidence, not permanent blacklist
+      behaviorScore -= 25;
     }
 
-    // --- LAYER 4: Context Engine ---
+    // --- LAYER 4: Context & Quality Scoring ---
     let contextScore = 0;
-
-    // Meal Period Match
-    if (meal.mealPeriods.includes(activeMealPeriod)) {
+    if (meal.mealPeriods?.includes(activeMealPeriod)) {
       contextScore += 25;
     } else {
       contextScore -= 10;
     }
 
-    // Distance & Price scoring
     let distanceAndPriceScore = 0;
-    // Closer is better
-    if (distanceKm <= 2.5) {
-      distanceAndPriceScore += 20;
-    } else if (distanceKm <= 5.0) {
-      distanceAndPriceScore += 10;
-    }
+    if (distanceKm <= 2.5) distanceAndPriceScore += 20;
+    else if (distanceKm <= 5.0) distanceAndPriceScore += 10;
 
-    // Restaurant Quality
     const restaurantQualityScore = Math.round(restaurant.rating * 5) + (restaurant.reviewCount > 100 ? 5 : 0);
 
-    // Composite total score
     const totalScore = 
       explicitScore + 
       behaviorScore + 
@@ -222,21 +198,17 @@ export function computeRecommendations({
       distanceAndPriceScore + 
       restaurantQualityScore;
 
-    // Generate calm, lightweight explanation (Never robotic AI jargon)
-    let lightExplanation = 'Good option nearby';
-
+    let lightExplanation = 'Recommended choice nearby';
     if (orderRecord && orderRecord.count > 2) {
-      lightExplanation = 'One of your regulars';
+      lightExplanation = 'One of your regular orders';
     } else if (ratingRecord && ratingRecord.rating >= 4.8) {
-      lightExplanation = 'Similar to meals you rated highly';
-    } else if (meal.mealPeriods.includes(activeMealPeriod) && explicitScore > 20) {
-      lightExplanation = `Fits your usual ${getMealPeriodLabel(activeMealPeriod).toLowerCase()}`;
+      lightExplanation = 'Matches your high-rated picks';
+    } else if (meal.mealPeriods?.includes(activeMealPeriod) && explicitScore > 20) {
+      lightExplanation = `Great for ${getMealPeriodLabel(activeMealPeriod).toLowerCase()}`;
     } else if (distanceKm <= 2.2) {
-      lightExplanation = 'Top pick within 2 km';
-    } else if (meal.isPopular) {
-      lightExplanation = 'Popular in this area right now';
-    } else if (userProfile.preferences.explicitCuisines.includes(meal.cuisine)) {
-      lightExplanation = `Fresh ${meal.cuisine} favorite`;
+      lightExplanation = `Nearby (${distanceKm} km)`;
+    } else if (userProfile.preferences?.explicitCuisines?.includes(meal.cuisine)) {
+      lightExplanation = `Fresh ${meal.cuisine} recommendation`;
     }
 
     const price = currentLocation.currency === 'NGN' ? meal.priceNGN : meal.priceGBP;
@@ -265,28 +237,58 @@ export function computeRecommendations({
 
   // Sort descending by total score
   scoredCandidates.sort((a, b) => b.totalScore - a.totalScore);
-
   const totalEligible = scoredCandidates.length;
 
-  // Handle pagination for "Show me something else"
-  const startIdx = skipCount % Math.max(1, totalEligible);
-  let pageItems = scoredCandidates.slice(startIdx, startIdx + count);
+  if (totalEligible === 0) {
+    return {
+      recommendations: [],
+      totalEligible: 0,
+      weakMatchWarning: `No open restaurants found near ${currentLocation.label}. Try changing your location or checking back during opening hours.`
+    };
+  }
 
-  // If wrapped around
-  if (pageItems.length < count && totalEligible > count) {
-    const remaining = count - pageItems.length;
-    pageItems = [...pageItems, ...scoredCandidates.slice(0, remaining)];
+  // --- LAYER 5: Diversity-Enforced Top-3 Selection ---
+  // Apply controlled diversity across category, cuisine, and meal type
+  const offset = skipCount % Math.max(1, totalEligible);
+  const rotatedCandidates = [
+    ...scoredCandidates.slice(offset),
+    ...scoredCandidates.slice(0, offset)
+  ];
+
+  const selected: ScoredRecommendation[] = [];
+  const usedCategories = new Set<string>();
+  const usedCuisines = new Set<string>();
+
+  // Pass 1: Select items with distinct category or cuisine
+  for (const candidate of rotatedCandidates) {
+    if (selected.length >= count) break;
+    const cat = candidate.meal.category;
+    const cuis = candidate.meal.cuisine;
+
+    if (!usedCategories.has(cat) || !usedCuisines.has(cuis) || selected.length === 0) {
+      selected.push(candidate);
+      usedCategories.add(cat);
+      usedCuisines.add(cuis);
+    }
+  }
+
+  // Pass 2: Fill remaining if needed
+  if (selected.length < count) {
+    for (const candidate of rotatedCandidates) {
+      if (selected.length >= count) break;
+      if (!selected.some(s => s.meal.id === candidate.meal.id)) {
+        selected.push(candidate);
+      }
+    }
   }
 
   let weakMatchWarning: string | undefined;
-  if (totalEligible === 0) {
-    weakMatchWarning = `We couldn't find an open match within ${maxDistanceKm} km of ${currentLocation.label}. Try adjusting your search radius or changing location.`;
-  } else if (totalEligible < 3) {
-    weakMatchWarning = `Only ${totalEligible} matching option(s) found nearby. Expanding to 5 km or checking discovery mode might offer more choices.`;
+  if (totalEligible < 3) {
+    weakMatchWarning = `Only ${totalEligible} open option(s) available right now.`;
   }
 
   return {
-    recommendations: pageItems,
+    recommendations: selected,
     totalEligible,
     weakMatchWarning
   };

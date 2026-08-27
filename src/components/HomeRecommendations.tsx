@@ -24,7 +24,7 @@ export const HomeRecommendations: React.FC = () => {
     recommendations,
     selectedMeal,
     setSelectedMeal,
-    openRestaurantDetailsModal,
+    openRestaurantDetails,
     showNextRecommendations,
     rejectMeal,
     mealPeriod,
@@ -274,7 +274,7 @@ export const HomeRecommendations: React.FC = () => {
                     onClick={(e) => {
                       e.stopPropagation();
                       recordTap(`Opened restaurant modal for ${primaryRec.restaurant.name}`);
-                      openRestaurantDetailsModal(primaryRec.restaurant.id);
+                      openRestaurantDetails(primaryRec.restaurant);
                     }}
                     className="hover:text-white underline decoration-white/50 hover:decoration-white transition-all font-bold"
                     title="View Kitchen & Hygiene Details"
@@ -489,7 +489,7 @@ export const HomeRecommendations: React.FC = () => {
                       onClick={(e) => {
                         e.stopPropagation();
                         recordTap(`Opened restaurant modal for ${rec.restaurant.name}`);
-                        openRestaurantDetailsModal(rec.restaurant.id);
+                        openRestaurantDetails(rec.restaurant);
                       }}
                       className="truncate hover:text-[#C85C43] hover:underline font-semibold text-left"
                       title="View Kitchen & Hygiene Details"

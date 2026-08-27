@@ -89,6 +89,7 @@ export interface Meal {
   dietaryFlags: DietaryFlag[];
   mealPeriods: MealPeriod[];
   isAvailable: boolean;
+  isDemo?: boolean;
   stockCount?: number; // Live available portions in kitchen
   lowStockThreshold?: number; // Warning trigger count (e.g. 5)
   customizationOptions: CustomizationOption[];
@@ -110,6 +111,9 @@ export interface Restaurant {
   image: string;
   logo: string;
   isOpen: boolean;
+  status?: 'open' | 'closed' | 'temporarily_unavailable' | 'busy';
+  acceptingOrders?: boolean;
+  isDemo?: boolean;
   isBusyMode?: boolean; // When active, adds prep buffer time to orders
   prepBufferMinutes?: number; // e.g. +15 mins during rush hour
   orderAcceptanceMode: 'manual' | 'auto';
@@ -125,6 +129,7 @@ export interface Restaurant {
   minimumOrderGBP: number;
   verified: boolean;
   cuisines: CountryCuisine[];
+  coordinates?: { lat: number; lng: number };
 }
 
 export interface SavedLocation {
@@ -136,6 +141,7 @@ export interface SavedLocation {
   isDefault?: boolean;
   distanceMultiplier: number;
   currency: Currency;
+  coordinates?: { lat: number; lng: number };
 }
 
 export interface UserSafetyProfile {
@@ -260,11 +266,59 @@ export interface CartItem {
   specialInstructions?: string;
 }
 
-export type OrderStatus = 'confirmed' | 'preparing' | 'ready' | 'on_the_way' | 'delivered';
+export type OrderStatus = 
+  | 'cart' 
+  | 'checkout' 
+  | 'payment_pending' 
+  | 'paid' 
+  | 'restaurant_pending' 
+  | 'accepted' 
+  | 'preparing' 
+  | 'ready' 
+  | 'out_for_delivery' 
+  | 'delivered' 
+  | 'payment_failed' 
+  | 'rejected' 
+  | 'cancelled' 
+  | 'refunded'
+  | 'confirmed' // legacy support
+  | 'on_the_way'; // legacy support
+
+export type RejectionReason = 
+  | 'Too expensive' 
+  | 'Too far' 
+  | 'Not hungry for this' 
+  | 'Don\'t like this' 
+  | 'Had it recently' 
+  | 'Too spicy' 
+  | 'Other';
+
+export type RecommendationEventType = 
+  | 'impression' 
+  | 'clicked' 
+  | 'rejected' 
+  | 'meal_added' 
+  | 'meal_ordered' 
+  | 'meal_rated';
+
+export interface RecommendationEvent {
+  id?: string;
+  userId: string;
+  mealId?: string;
+  restaurantId?: string;
+  eventType: RecommendationEventType;
+  rejectionReason?: RejectionReason;
+  position?: number;
+  timestamp: string;
+  locationContext?: string;
+}
 
 export interface Order {
   id: string;
   orderNumber: string;
+  userId: string;
+  customerName?: string;
+  customerPhone?: string;
   items: CartItem[];
   restaurantId: string;
   restaurantName: string;
@@ -276,8 +330,12 @@ export interface Order {
   total: number;
   currency: Currency;
   status: OrderStatus;
+  paymentStatus: 'pending' | 'paid' | 'failed' | 'refunded';
+  paymentReference?: string;
+  paymentMethod?: string;
   createdAt: string;
   estimatedDeliveryTime: string;
+  tapCount?: number;
   driverName?: string;
   driverPhone?: string;
   driverVehicle?: string;

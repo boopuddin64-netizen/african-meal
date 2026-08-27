@@ -1,0 +1,14 @@
+import { initializeApp, getApps, getApp } from 'firebase/app';
+import { getFirestore } from 'firebase/firestore';
+import { getAuth } from 'firebase/auth';
+import config from '../../firebase-applet-config.json';
+
+const app = getApps().length === 0 ? initializeApp(config) : getApp();
+
+// Use explicit databaseId if provided in config, otherwise default
+export const db = config.firestoreDatabaseId 
+  ? getFirestore(app, config.firestoreDatabaseId) 
+  : getFirestore(app);
+
+export const auth = getAuth(app);
+export default app;

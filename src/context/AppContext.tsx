@@ -18,18 +18,43 @@ import {
   UserRole,
   OrderStatus,
   ThemeMode,
-  CourierMessage
+  CourierMessage,
+  RejectionReason
 } from '../types';
 import { 
-  MEALS, 
-  RESTAURANTS, 
-  INITIAL_SAVED_LOCATIONS, 
-  INITIAL_USER_PROFILE 
+  INITIAL_USER_PROFILE,
+  RESTAURANTS as INITIAL_RESTAURANTS,
+  MEALS as INITIAL_MEALS
 } from '../data/mockData';
 import { 
   computeRecommendations, 
   getCurrentMealPeriod 
 } from '../services/recommendationEngine';
+import { 
+  subscribeToAuthChanges, 
+  updateUserProfile as updateFirebaseUserProfile,
+  DEFAULT_USER_PROFILE,
+  loginWithEmail as authLoginWithEmail,
+  signUpWithEmail as authSignUpWithEmail,
+  loginWithGoogle as authLoginWithGoogle,
+  logoutUser as authLogoutUser
+} from '../services/authService';
+import { 
+  seedFirestoreInitialData, 
+  subscribeToRestaurants, 
+  updateRestaurant 
+} from '../services/restaurantService';
+import { 
+  subscribeToMeals, 
+  updateMeal 
+} from '../services/mealService';
+import { 
+  subscribeToOrders, 
+  createOrderInFirestore, 
+  updateOrderStatusInFirestore 
+} from '../services/orderService';
+import { logRecommendationEvent } from '../services/analyticsService';
+import { MAX_SAVED_LOCATIONS } from '../services/locationService';
 
 interface AppContextType {
   // Navigation & Views
@@ -40,7 +65,7 @@ interface AppContextType {
   savedLocations: SavedLocation[];
   currentLocation: SavedLocation;
   selectLocation: (locationId: string) => void;
-  addSavedLocation: (location: Omit<SavedLocation, 'id'>) => void;
+  addSavedLocation: (location: Omit<SavedLocation, 'id'>) => boolean;
   deleteSavedLocation: (locationId: string) => void;
   setDefaultLocation: (locationId: string) => void;
   searchRadiusKm: number;
@@ -56,7 +81,7 @@ interface AppContextType {
   recommendations: ScoredRecommendation[];
   skipCount: number;
   showNextRecommendations: () => void;
-  rejectMeal: (mealId: string, reason: string) => void;
+  rejectMeal: (mealId: string, reason: RejectionReason) => void;
   weakMatchWarning?: string;
   totalEligibleRecommendations: number;
 
@@ -110,7 +135,7 @@ interface AppContextType {
   orders: Order[];
   activeOrder: Order | null;
   setActiveOrder: (order: Order | null) => void;
-  placeOrder: (fulfillmentMethod: 'delivery' | 'pickup') => Order;
+  placeOrder: (fulfillmentMethod: 'delivery' | 'pickup') => Promise<Order>;
   submitOrderRating: (orderId: string, foodRating: number, restaurantRating: number, deliveryRating: number, feedbackTags: string[]) => void;
   cancelActiveOrder: (orderId: string) => void;
   updateOrderStatus: (orderId: string, status: OrderStatus) => void;
@@ -132,21 +157,26 @@ interface AppContextType {
   resetTapCount: () => void;
   recentTapLogs: string[];
 
+  // Auth Functions
+  loginWithEmail: (email: string, pass: string) => Promise<void>;
+  signUpWithEmail: (email: string, pass: string, name: string) => Promise<void>;
+  loginWithGoogle: () => Promise<void>;
+  logoutUser: () => Promise<void>;
+
   // Helpers
   allMeals: Meal[];
   allRestaurants: Restaurant[];
+  isLoadingData: boolean;
 }
 
 const AppContext = createContext<AppContextType | undefined>(undefined);
 
 export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
   // Navigation
-  const [currentView, setCurrentView] = useState<'home' | 'discovery' | 'merchant' | 'profile' | 'prd'>('home');
+  const [currentView, setCurrentView] = useState<'home' | 'discovery' | 'merchant' | 'courier' | 'profile' | 'prd'>('home');
 
-  // Location
-  const [savedLocations, setSavedLocations] = useState<SavedLocation[]>(INITIAL_SAVED_LOCATIONS);
-  const [currentLocationId, setCurrentLocationId] = useState<string>('loc_ph_1');
-  const [searchRadiusKm, setSearchRadiusKm] = useState<number>(10);
+  // Loading state
+  const [isLoadingData, setIsLoadingData] = useState<boolean>(true);
 
   // Time & Meal Period
   const [mealPeriod, setMealPeriod] = useState<MealPeriod>(() => getCurrentMealPeriod());
@@ -155,9 +185,12 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   // User Profile
   const [userProfile, setUserProfile] = useState<UserProfile>(INITIAL_USER_PROFILE);
 
-  // Restaurants & Meals state
-  const [allRestaurants, setAllRestaurants] = useState<Restaurant[]>(RESTAURANTS);
-  const [allMeals, setAllMeals] = useState<Meal[]>(MEALS);
+  // Restaurants & Meals state (Real-time from Firestore)
+  const [allRestaurants, setAllRestaurants] = useState<Restaurant[]>(INITIAL_RESTAURANTS);
+  const [allMeals, setAllMeals] = useState<Meal[]>(INITIAL_MEALS);
+
+  // Search Radius
+  const [searchRadiusKm, setSearchRadiusKm] = useState<number>(10);
 
   // Recommendation skip
   const [skipCount, setSkipCount] = useState<number>(0);
@@ -171,16 +204,6 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   const [isRestaurantDetailsModalOpen, setIsRestaurantDetailsModalOpen] = useState<boolean>(false);
   const [selectedRestaurantForDetails, setSelectedRestaurantForDetails] = useState<Restaurant | null>(null);
 
-  const openRestaurantDetails = (restaurant: Restaurant) => {
-    recordTap(`Opened restaurant details for ${restaurant.name}`);
-    setSelectedRestaurantForDetails(restaurant);
-    setIsRestaurantDetailsModalOpen(true);
-  };
-
-  const closeRestaurantDetails = () => {
-    setIsRestaurantDetailsModalOpen(false);
-  };
-
   // Cart
   const [cartItems, setCartItems] = useState<CartItem[]>([]);
 
@@ -192,10 +215,10 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   const [activeMerchantRestaurantId, setActiveMerchantRestaurantId] = useState<string>('rest_ph_1');
 
   // Tap tracking
-  const [tapCount, setTapCount] = useState<number>(1); // Started at 1 on initial load
+  const [tapCount, setTapCount] = useState<number>(1);
   const [recentTapLogs, setRecentTapLogs] = useState<string[]>(['Opened App']);
 
-  // Role & Theme
+  // Theme
   const [theme, setTheme] = useState<ThemeMode>(() => userProfile.theme || 'light');
 
   // Apply theme class to document root
@@ -207,18 +230,106 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }
   }, [theme]);
 
+  // --- Seed Firestore & Subscribe Realtime ---
+  useEffect(() => {
+    let unsubscribeAuth: () => void;
+    let unsubscribeRest: () => void;
+    let unsubscribeMeals: () => void;
+    let unsubscribeOrders: () => void;
+
+    async function initFirebaseSync() {
+      setIsLoadingData(true);
+      await seedFirestoreInitialData();
+
+      // Auth Sync
+      unsubscribeAuth = subscribeToAuthChanges((profile) => {
+        if (profile) {
+          setUserProfile(profile);
+          if (profile.theme) setTheme(profile.theme);
+        } else {
+          setUserProfile(INITIAL_USER_PROFILE);
+        }
+      });
+
+      // Restaurants Sync
+      unsubscribeRest = subscribeToRestaurants((rests) => {
+        if (rests.length > 0) setAllRestaurants(rests);
+      });
+
+      // Meals Sync
+      unsubscribeMeals = subscribeToMeals((mList) => {
+        if (mList.length > 0) setAllMeals(mList);
+      });
+
+      setIsLoadingData(false);
+    }
+
+    initFirebaseSync();
+
+    return () => {
+      if (unsubscribeAuth) unsubscribeAuth();
+      if (unsubscribeRest) unsubscribeRest();
+      if (unsubscribeMeals) unsubscribeMeals();
+      if (unsubscribeOrders) unsubscribeOrders();
+    };
+  }, []);
+
+  // Sync Orders for current active user
+  useEffect(() => {
+    if (!userProfile?.id) return;
+    const unsub = subscribeToOrders(
+      userProfile.id,
+      userProfile.role,
+      activeMerchantRestaurantId,
+      (orderList) => {
+        setOrders(orderList);
+        if (orderList.length > 0) {
+          const currentActive = orderList.find(o => 
+            o.status !== 'delivered' && o.status !== 'cancelled' && o.status !== 'rejected'
+          );
+          if (currentActive) setActiveOrder(currentActive);
+        }
+      }
+    );
+    return () => unsub();
+  }, [userProfile?.id, userProfile?.role, activeMerchantRestaurantId]);
+
+  // Tap logger helper
+  const recordTap = (actionDescription?: string) => {
+    setTapCount(prev => prev + 1);
+    if (actionDescription) {
+      setRecentTapLogs(prev => [actionDescription, ...prev.slice(0, 14)]);
+    }
+  };
+
+  const resetTapCount = () => {
+    setTapCount(1);
+    setRecentTapLogs(['Reset Tap Count']);
+  };
+
+  // Theme toggle
   const toggleTheme = () => {
     setTheme(prev => {
       const next = prev === 'light' ? 'dark' : 'light';
       setUserProfile(u => ({ ...u, theme: next }));
+      if (userProfile.id && userProfile.id !== 'guest_user') {
+        updateFirebaseUserProfile(userProfile.id, { theme: next });
+      }
       return next;
     });
     recordTap('Toggled dark/light theme');
   };
 
+  // Role Switcher
   const setUserRole = (newRole: UserRole, options?: { navigate?: boolean }) => {
     recordTap(`Switched user role to ${newRole}`);
-    setUserProfile(prev => ({ ...prev, role: newRole }));
+    setUserProfile(prev => {
+      const updated = { ...prev, role: newRole };
+      if (userProfile.id && userProfile.id !== 'guest_user') {
+        updateFirebaseUserProfile(userProfile.id, { role: newRole });
+      }
+      return updated;
+    });
     if (options?.navigate !== false) {
       if (newRole === 'restaurant_staff') {
         setCurrentView('merchant');
@@ -230,6 +341,495 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         }
       }
     }
+  };
+
+  // Locations management
+  const savedLocations = userProfile.savedLocations || [];
+  const currentLocation = useMemo(() => {
+    return savedLocations.find(l => l.id === userProfile.currentLocationId) || 
+      savedLocations.find(l => l.isDefault) || 
+      savedLocations[0];
+  }, [savedLocations, userProfile.currentLocationId]);
+
+  const selectLocation = (locationId: string) => {
+    recordTap('Selected active delivery location');
+    setUserProfile(prev => {
+      const updated = { ...prev, currentLocationId: locationId };
+      if (prev.id && prev.id !== 'guest_user') {
+        updateFirebaseUserProfile(prev.id, { currentLocationId: locationId });
+      }
+      return updated;
+    });
+  };
+
+  const addSavedLocation = (locationData: Omit<SavedLocation, 'id'>): boolean => {
+    if (savedLocations.length >= MAX_SAVED_LOCATIONS) {
+      alert(`Maximum limit of ${MAX_SAVED_LOCATIONS} saved locations reached. Delete an existing location first.`);
+      return false;
+    }
+    recordTap('Added new saved location');
+    const newLoc: SavedLocation = {
+      ...locationData,
+      id: `loc_${Date.now()}`
+    };
+    const updatedLocs = [...savedLocations, newLoc];
+    setUserProfile(prev => {
+      const updated = { ...prev, savedLocations: updatedLocs };
+      if (prev.id && prev.id !== 'guest_user') {
+        updateFirebaseUserProfile(prev.id, { savedLocations: updatedLocs });
+      }
+      return updated;
+    });
+    return true;
+  };
+
+  const deleteSavedLocation = (locationId: string) => {
+    recordTap('Deleted saved location');
+    const updatedLocs = savedLocations.filter(l => l.id !== locationId);
+    setUserProfile(prev => {
+      const updated = { ...prev, savedLocations: updatedLocs };
+      if (prev.id && prev.id !== 'guest_user') {
+        updateFirebaseUserProfile(prev.id, { savedLocations: updatedLocs });
+      }
+      return updated;
+    });
+  };
+
+  const setDefaultLocation = (locationId: string) => {
+    recordTap('Set default delivery location');
+    const updatedLocs = savedLocations.map(l => ({
+      ...l,
+      isDefault: l.id === locationId
+    }));
+    setUserProfile(prev => {
+      const updated = { ...prev, savedLocations: updatedLocs };
+      if (prev.id && prev.id !== 'guest_user') {
+        updateFirebaseUserProfile(prev.id, { savedLocations: updatedLocs });
+      }
+      return updated;
+    });
+  };
+
+  // Recommendations Computation
+  const { recommendations, totalEligibleRecommendations, weakMatchWarning } = useMemo(() => {
+    if (!currentLocation) {
+      return { recommendations: [], totalEligibleRecommendations: 0, weakMatchWarning: 'No location selected' };
+    }
+    return computeRecommendations({
+      meals: allMeals,
+      restaurants: allRestaurants,
+      userProfile,
+      currentLocation,
+      activeMealPeriod: mealPeriod,
+      maxDistanceKm: searchRadiusKm,
+      skipCount,
+      count: 3
+    });
+  }, [allMeals, allRestaurants, userProfile, currentLocation, mealPeriod, searchRadiusKm, skipCount]);
+
+  // Log recommendation impression event
+  useEffect(() => {
+    if (recommendations.length > 0 && userProfile.id) {
+      recommendations.forEach((rec, idx) => {
+        logRecommendationEvent({
+          userId: userProfile.id,
+          mealId: rec.meal.id,
+          restaurantId: rec.restaurant.id,
+          eventType: 'impression',
+          position: idx + 1,
+          timestamp: new Date().toISOString(),
+          locationContext: currentLocation?.label || 'Default'
+        });
+      });
+    }
+  }, [recommendations, userProfile.id, currentLocation?.label]);
+
+  const showNextRecommendations = () => {
+    recordTap('Clicked Show Me Something Else');
+    setSkipCount(prev => prev + 3);
+  };
+
+  // Rejection with reason learning
+  const rejectMeal = (mealId: string, reason: RejectionReason) => {
+    recordTap(`Rejected meal with reason: ${reason}`);
+    logRecommendationEvent({
+      userId: userProfile.id,
+      mealId,
+      eventType: 'rejected',
+      rejectionReason: reason,
+      timestamp: new Date().toISOString()
+    });
+
+    setUserProfile(prev => {
+      const newRejected = [...(prev.behavior.rejectedMealIds || []), {
+        mealId,
+        reason,
+        timestamp: new Date().toISOString()
+      }];
+      const updated = {
+        ...prev,
+        behavior: { ...prev.behavior, rejectedMealIds: newRejected }
+      };
+      if (prev.id && prev.id !== 'guest_user') {
+        updateFirebaseUserProfile(prev.id, { behavior: updated.behavior });
+      }
+      return updated;
+    });
+
+    showNextRecommendations();
+  };
+
+  // Cart operations
+  const addToCart = (meal: Meal, selectedCustomizations: CustomizationOption[] = [], instructions?: string) => {
+    recordTap(`Added ${meal.name} to cart`);
+    logRecommendationEvent({
+      userId: userProfile.id,
+      mealId: meal.id,
+      restaurantId: meal.restaurantId,
+      eventType: 'meal_added',
+      timestamp: new Date().toISOString()
+    });
+
+    const restaurant = allRestaurants.find(r => r.id === meal.restaurantId) || {
+      id: meal.restaurantId,
+      name: meal.restaurantName,
+      deliveryFeeNGN: 800,
+      deliveryFeeGBP: 2.50
+    } as Restaurant;
+
+    const customTotal = selectedCustomizations.reduce((acc, c) => acc + c.priceDelta, 0);
+    const basePrice = currentLocation.currency === 'NGN' ? meal.priceNGN : meal.priceGBP;
+    const itemPrice = basePrice + customTotal;
+
+    const newItem: CartItem = {
+      id: `item_${Date.now()}_${Math.random().toString(36).substring(2, 5)}`,
+      meal,
+      restaurant,
+      quantity: 1,
+      selectedCustomizations,
+      itemPrice,
+      specialInstructions: instructions
+    };
+
+    setCartItems(prev => {
+      // If cart has items from another restaurant, prompt or clear
+      if (prev.length > 0 && prev[0].restaurant.id !== restaurant.id) {
+        if (confirm('Your cart contains items from another restaurant. Clear cart and add this meal?')) {
+          return [newItem];
+        }
+        return prev;
+      }
+      return [...prev, newItem];
+    });
+
+    setIsCartOpen(true);
+  };
+
+  const removeFromCart = (cartItemId: string) => {
+    recordTap('Removed item from cart');
+    setCartItems(prev => prev.filter(i => i.id !== cartItemId));
+  };
+
+  const updateCartQuantity = (cartItemId: string, delta: number) => {
+    recordTap(`Updated cart quantity (${delta > 0 ? '+1' : '-1'})`);
+    setCartItems(prev => prev.map(item => {
+      if (item.id === cartItemId) {
+        const newQty = item.quantity + delta;
+        return newQty > 0 ? { ...item, quantity: newQty } : null;
+      }
+      return item;
+    }).filter(Boolean) as CartItem[]);
+  };
+
+  const clearCart = () => {
+    setCartItems([]);
+  };
+
+  // Cart financial totals
+  const cartSubtotal = useMemo(() => {
+    return cartItems.reduce((acc, item) => acc + (item.itemPrice * item.quantity), 0);
+  }, [cartItems]);
+
+  const cartDeliveryFee = useMemo(() => {
+    if (cartItems.length === 0) return 0;
+    const rest = cartItems[0].restaurant;
+    return currentLocation.currency === 'NGN' ? (rest.deliveryFeeNGN || 800) : (rest.deliveryFeeGBP || 2.50);
+  }, [cartItems, currentLocation]);
+
+  const cartServiceFee = useMemo(() => {
+    if (cartItems.length === 0) return 0;
+    return Math.round(cartSubtotal * 0.05); // 5% service fee
+  }, [cartSubtotal]);
+
+  const cartTotal = cartSubtotal + cartDeliveryFee + cartServiceFee;
+
+  // Order Placement (Firestore state machine)
+  const placeOrder = async (fulfillmentMethod: 'delivery' | 'pickup'): Promise<Order> => {
+    recordTap('Completed checkout & placed order');
+    const orderNum = `ORD-${Math.floor(100000 + Math.random() * 900000)}`;
+    const newOrder: Order = {
+      id: `ord_${Date.now()}`,
+      orderNumber: orderNum,
+      userId: userProfile.id,
+      customerName: userProfile.name,
+      customerPhone: userProfile.phone,
+      items: [...cartItems],
+      restaurantId: cartItems[0].restaurant.id,
+      restaurantName: cartItems[0].restaurant.name,
+      fulfillmentMethod,
+      deliveryAddress: currentLocation,
+      subtotal: cartSubtotal,
+      deliveryFee: cartDeliveryFee,
+      serviceFee: cartServiceFee,
+      total: cartTotal,
+      currency: currentLocation.currency,
+      status: 'payment_pending',
+      paymentStatus: 'pending',
+      createdAt: new Date().toISOString(),
+      estimatedDeliveryTime: '25-35 mins',
+      driverName: 'Emeka Nwosu (Courier)',
+      driverPhone: '+234 802 987 6543',
+      driverVehicle: 'Honda Motorcycle (PH-342-XY)',
+      tapCount,
+      courierMessages: [
+        {
+          id: 'msg_init',
+          sender: 'system',
+          text: 'Order placed securely in Firestore. Kitchen notified.',
+          timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+        }
+      ]
+    };
+
+    // Save order in Firestore
+    await createOrderInFirestore(newOrder);
+
+    // Record order analytics event
+    logRecommendationEvent({
+      userId: userProfile.id,
+      restaurantId: newOrder.restaurantId,
+      eventType: 'meal_ordered',
+      timestamp: new Date().toISOString()
+    });
+
+    setOrders(prev => [newOrder, ...prev]);
+    setActiveOrder(newOrder);
+    clearCart();
+    setIsCheckoutOpen(false);
+    return newOrder;
+  };
+
+  const updateOrderStatus = async (orderId: string, status: OrderStatus) => {
+    recordTap(`Updated order status to ${status}`);
+    await updateOrderStatusInFirestore(orderId, status);
+  };
+
+  const cancelActiveOrder = async (orderId: string) => {
+    recordTap('Cancelled active order');
+    await updateOrderStatusInFirestore(orderId, 'cancelled');
+  };
+
+  const submitOrderRating = (orderId: string, foodRating: number, restaurantRating: number, deliveryRating: number, feedbackTags: string[]) => {
+    recordTap('Submitted order rating feedback');
+    const ratingObj = {
+      foodRating,
+      restaurantRating,
+      deliveryRating,
+      feedbackTags,
+      timestamp: new Date().toISOString()
+    };
+
+    updateOrderStatusInFirestore(orderId, 'delivered', { ratingSubmitted: ratingObj });
+  };
+
+  // Merchant Actions
+  const toggleMealAvailability = async (mealId: string) => {
+    recordTap('Toggled meal availability');
+    const targetMeal = allMeals.find(m => m.id === mealId);
+    if (targetMeal) {
+      await updateMeal(mealId, { isAvailable: !targetMeal.isAvailable });
+    }
+  };
+
+  const updateMealStock = async (mealId: string, countOrDelta: number, isAbsolute: boolean = false) => {
+    const targetMeal = allMeals.find(m => m.id === mealId);
+    if (targetMeal) {
+      const current = targetMeal.stockCount || 10;
+      const next = isAbsolute ? Math.max(0, countOrDelta) : Math.max(0, current + countOrDelta);
+      await updateMeal(mealId, { stockCount: next, isAvailable: next > 0 });
+    }
+  };
+
+  const batchStockUpMeals = async (restaurantId: string, defaultCount: number = 20) => {
+    recordTap('Batch restocked kitchen meals');
+    const restMeals = allMeals.filter(m => m.restaurantId === restaurantId);
+    for (const m of restMeals) {
+      await updateMeal(m.id, { stockCount: defaultCount, isAvailable: true });
+    }
+  };
+
+  const toggleRestaurantOpenStatus = async (restaurantId: string) => {
+    recordTap('Toggled restaurant operating status');
+    const rest = allRestaurants.find(r => r.id === restaurantId);
+    if (rest) {
+      await updateRestaurant(restaurantId, { isOpen: !rest.isOpen, acceptingOrders: !rest.isOpen });
+    }
+  };
+
+  const toggleOrderAcceptanceMode = async (restaurantId: string) => {
+    recordTap('Toggled order acceptance mode (Auto/Manual)');
+    const rest = allRestaurants.find(r => r.id === restaurantId);
+    if (rest) {
+      const nextMode = rest.orderAcceptanceMode === 'auto' ? 'manual' : 'auto';
+      await updateRestaurant(restaurantId, { orderAcceptanceMode: nextMode });
+    }
+  };
+
+  const updateRestaurantDetails = async (restaurantId: string, updates: Partial<Restaurant>) => {
+    recordTap('Updated restaurant profile details');
+    await updateRestaurant(restaurantId, updates);
+  };
+
+  // Auth Methods
+  const loginWithEmail = async (email: string, pass: string) => {
+    const profile = await authLoginWithEmail(email, pass);
+    setUserProfile(profile);
+  };
+
+  const signUpWithEmail = async (email: string, pass: string, name: string) => {
+    const profile = await authSignUpWithEmail(email, pass, name);
+    setUserProfile(profile);
+  };
+
+  const loginWithGoogle = async () => {
+    const profile = await authLoginWithGoogle();
+    setUserProfile(profile);
+  };
+
+  const logoutUser = async () => {
+    await authLogoutUser();
+    setUserProfile(INITIAL_USER_PROFILE);
+  };
+
+  // Misc Profile Updates
+  const updateUserProfile = (updates: Partial<UserProfile>) => {
+    setUserProfile(prev => {
+      const updated = { ...prev, ...updates };
+      if (prev.id && prev.id !== 'guest_user') {
+        updateFirebaseUserProfile(prev.id, updates);
+      }
+      return updated;
+    });
+  };
+
+  const updateKitchenStaffProfile = (updates: Partial<KitchenStaffProfile>) => {
+    setUserProfile(prev => {
+      const updated = {
+        ...prev,
+        kitchenStaff: { ...prev.kitchenStaff, ...updates } as KitchenStaffProfile
+      };
+      if (prev.id && prev.id !== 'guest_user') {
+        updateFirebaseUserProfile(prev.id, { kitchenStaff: updated.kitchenStaff });
+      }
+      return updated;
+    });
+  };
+
+  const updateCourierProfile = (updates: Partial<CourierProfile>) => {
+    setUserProfile(prev => {
+      const updated = {
+        ...prev,
+        courier: { ...prev.courier, ...updates } as CourierProfile
+      };
+      if (prev.id && prev.id !== 'guest_user') {
+        updateFirebaseUserProfile(prev.id, { courier: updated.courier });
+      }
+      return updated;
+    });
+  };
+
+  const updatePreferences = (newPrefs: Partial<UserProfile['preferences']>) => {
+    setUserProfile(prev => {
+      const updated = {
+        ...prev,
+        preferences: { ...prev.preferences, ...newPrefs }
+      };
+      if (prev.id && prev.id !== 'guest_user') {
+        updateFirebaseUserProfile(prev.id, { preferences: updated.preferences });
+      }
+      return updated;
+    });
+  };
+
+  const toggleAllergen = (allergen: Allergen) => {
+    const current = userProfile.safety?.allergies || [];
+    const updated = current.includes(allergen)
+      ? current.filter(a => a !== allergen)
+      : [...current, allergen];
+    setUserProfile(prev => {
+      const u = { ...prev, safety: { ...prev.safety, allergies: updated } };
+      if (prev.id && prev.id !== 'guest_user') {
+        updateFirebaseUserProfile(prev.id, { safety: u.safety });
+      }
+      return u;
+    });
+  };
+
+  const toggleCuisine = (cuisine: CountryCuisine) => {
+    const current = userProfile.preferences?.explicitCuisines || [];
+    const updated = current.includes(cuisine)
+      ? current.filter(c => c !== cuisine)
+      : [...current, cuisine];
+    updatePreferences({ explicitCuisines: updated });
+  };
+
+  const setSpicePreference = (spice: SpiceLevel) => {
+    updatePreferences({ preferredSpiceLevel: spice });
+  };
+
+  const addDislikedIngredient = (ingredient: string) => {
+    if (!ingredient.trim()) return;
+    const current = userProfile.preferences?.dislikedIngredients || [];
+    if (!current.includes(ingredient.trim())) {
+      updatePreferences({ dislikedIngredients: [...current, ingredient.trim()] });
+    }
+  };
+
+  const removeDislikedIngredient = (ingredient: string) => {
+    const current = userProfile.preferences?.dislikedIngredients || [];
+    updatePreferences({ dislikedIngredients: current.filter(i => i !== ingredient) });
+  };
+
+  const toggleDietaryFlag = (flag: DietaryFlag) => {
+    const current = userProfile.preferences?.dietaryFlags || [];
+    const updated = current.includes(flag)
+      ? current.filter(f => f !== flag)
+      : [...current, flag];
+    updatePreferences({ dietaryFlags: updated });
+  };
+
+  const updateSafetyNotes = (notes: string) => {
+    setUserProfile(prev => {
+      const u = { ...prev, safety: { ...prev.safety, notes } };
+      if (prev.id && prev.id !== 'guest_user') {
+        updateFirebaseUserProfile(prev.id, { safety: u.safety });
+      }
+      return u;
+    });
+  };
+
+  const resetPreferencesToDefault = () => {
+    updatePreferences(INITIAL_USER_PROFILE.preferences);
+  };
+
+  const openRestaurantDetails = (restaurant: Restaurant) => {
+    recordTap(`Opened restaurant details for ${restaurant.name}`);
+    setSelectedRestaurantForDetails(restaurant);
+    setIsRestaurantDetailsModalOpen(true);
+  };
+
+  const closeRestaurantDetails = () => {
+    setIsRestaurantDetailsModalOpen(false);
   };
 
   const sendCourierMessage = (orderId: string, text: string) => {
@@ -244,548 +844,17 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
     setOrders(prev => prev.map(ord => {
       if (ord.id === orderId) {
-        return {
-          ...ord,
-          courierMessages: [...(ord.courierMessages || []), newMsg]
-        };
+        const msgs = [...(ord.courierMessages || []), newMsg];
+        updateOrderStatusInFirestore(orderId, ord.status, { courierMessages: msgs });
+        return { ...ord, courierMessages: msgs };
       }
       return ord;
     }));
-
-    if (activeOrder && activeOrder.id === orderId) {
-      setActiveOrder(prev => prev ? {
-        ...prev,
-        courierMessages: [...(prev.courierMessages || []), newMsg]
-      } : null);
-
-      // Automated simulated courier response after 1.8s
-      setTimeout(() => {
-        const replies = [
-          "Got it! I am just approaching the estate gate now.",
-          "Noted, thanks for letting me know! Will keep food upright and hot.",
-          "Understood! Calling you upon arrival in 3 minutes.",
-          "Confirmed! Food is safe in the thermal delivery pack."
-        ];
-        const randomReply = replies[Math.floor(Math.random() * replies.length)];
-        const courierReply: CourierMessage = {
-          id: `msg_courier_${Date.now()}`,
-          sender: 'courier',
-          text: randomReply,
-          timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-        };
-
-        setActiveOrder(curr => curr ? {
-          ...curr,
-          courierMessages: [...(curr.courierMessages || []), courierReply]
-        } : null);
-
-        setOrders(currOrders => currOrders.map(o => o.id === orderId ? {
-          ...o,
-          courierMessages: [...(o.courierMessages || []), courierReply]
-        } : o));
-      }, 1800);
-    }
   };
 
-  const currentLocation = useMemo(() => {
-    return savedLocations.find(l => l.id === currentLocationId) || savedLocations[0];
-  }, [savedLocations, currentLocationId]);
-
-  const recordTap = (actionDescription?: string) => {
-    setTapCount(prev => prev + 1);
-    if (actionDescription) {
-      setRecentTapLogs(prev => [actionDescription, ...prev.slice(0, 14)]);
-    }
-  };
-
-  const resetTapCount = () => {
-    setTapCount(1);
-    setRecentTapLogs(['Opened App']);
-  };
-
-  const selectLocation = (locationId: string) => {
-    recordTap(`Changed location to ${locationId}`);
-    setCurrentLocationId(locationId);
-    setSkipCount(0); // Reset recommendations for new location
-  };
-
-  const addSavedLocation = (location: Omit<SavedLocation, 'id'>) => {
-    const newLoc: SavedLocation = {
-      ...location,
-      id: `loc_${Date.now()}`
-    };
-    setSavedLocations(prev => [...prev, newLoc]);
-    setCurrentLocationId(newLoc.id);
-  };
-
-  const deleteSavedLocation = (locationId: string) => {
-    recordTap('Deleted saved location');
-    setSavedLocations(prev => prev.filter(l => l.id !== locationId));
-    if (currentLocationId === locationId) {
-      const remaining = savedLocations.filter(l => l.id !== locationId);
-      if (remaining.length > 0) {
-        setCurrentLocationId(remaining[0].id);
-      }
-    }
-  };
-
-  const setDefaultLocation = (locationId: string) => {
-    recordTap('Set default location');
-    setSavedLocations(prev => prev.map(l => ({
-      ...l,
-      isDefault: l.id === locationId
-    })));
-    setCurrentLocationId(locationId);
-  };
-
-  const updateUserProfile = (profile: Partial<UserProfile>) => {
-    recordTap('Updated user profile details');
-    setUserProfile(prev => ({
-      ...prev,
-      ...profile
-    }));
-  };
-
-  const updateKitchenStaffProfile = (profile: Partial<KitchenStaffProfile>) => {
-    recordTap('Updated kitchen staff profile details');
-    setUserProfile(prev => ({
-      ...prev,
-      kitchenStaff: prev.kitchenStaff ? { ...prev.kitchenStaff, ...profile } : undefined
-    }));
-  };
-
-  const updateCourierProfile = (profile: Partial<CourierProfile>) => {
-    recordTap('Updated courier rider profile details');
-    setUserProfile(prev => ({
-      ...prev,
-      courier: prev.courier ? { ...prev.courier, ...profile } : undefined
-    }));
-  };
-
-  const addDislikedIngredient = (ingredient: string) => {
-    const trimmed = ingredient.trim();
-    if (!trimmed) return;
-    recordTap(`Added avoided ingredient: ${trimmed}`);
-    setUserProfile(prev => ({
-      ...prev,
-      preferences: {
-        ...prev.preferences,
-        dislikedIngredients: Array.from(new Set([...prev.preferences.dislikedIngredients, trimmed]))
-      }
-    }));
-  };
-
-  const removeDislikedIngredient = (ingredient: string) => {
-    recordTap(`Removed avoided ingredient: ${ingredient}`);
-    setUserProfile(prev => ({
-      ...prev,
-      preferences: {
-        ...prev.preferences,
-        dislikedIngredients: prev.preferences.dislikedIngredients.filter(i => i.toLowerCase() !== ingredient.toLowerCase())
-      }
-    }));
-  };
-
-  const toggleDietaryFlag = (flag: DietaryFlag) => {
-    recordTap(`Toggled dietary flag: ${flag}`);
-    setUserProfile(prev => {
-      const exists = prev.preferences.dietaryFlags.includes(flag);
-      const updated = exists 
-        ? prev.preferences.dietaryFlags.filter(f => f !== flag)
-        : [...prev.preferences.dietaryFlags, flag];
-      return {
-        ...prev,
-        preferences: {
-          ...prev.preferences,
-          dietaryFlags: updated
-        }
-      };
-    });
-  };
-
-  const updateSafetyNotes = (notes: string) => {
-    setUserProfile(prev => ({
-      ...prev,
-      safety: {
-        ...prev.safety,
-        notes
-      }
-    }));
-  };
-
-  // Recommendations computation
-  const { recommendations, totalEligible: totalEligibleRecommendations, weakMatchWarning } = useMemo(() => {
-    return computeRecommendations({
-      meals: allMeals,
-      restaurants: allRestaurants,
-      userProfile,
-      currentLocation,
-      activeMealPeriod: mealPeriod,
-      maxDistanceKm: searchRadiusKm,
-      skipCount,
-      count: 3
-    });
-  }, [allMeals, allRestaurants, userProfile, currentLocation, mealPeriod, searchRadiusKm, skipCount]);
-
-  const showNextRecommendations = () => {
-    recordTap('Show me something else');
-    setSkipCount(prev => prev + 3);
-  };
-
-  const rejectMeal = (mealId: string, reason: string) => {
-    recordTap(`Not interested in meal (${reason})`);
-    setUserProfile(prev => ({
-      ...prev,
-      behavior: {
-        ...prev.behavior,
-        rejectedMealIds: [
-          ...prev.behavior.rejectedMealIds,
-          { mealId, reason, timestamp: new Date().toISOString() }
-        ]
-      }
-    }));
-  };
-
-  // Profile preferences modifications
-  const updatePreferences = (newPrefs: Partial<UserProfile['preferences']>) => {
-    setUserProfile(prev => ({
-      ...prev,
-      preferences: {
-        ...prev.preferences,
-        ...newPrefs
-      }
-    }));
-  };
-
-  const toggleAllergen = (allergen: Allergen) => {
-    recordTap(`Toggled allergen: ${allergen}`);
-    setUserProfile(prev => {
-      const exists = prev.safety.allergies.includes(allergen);
-      const updatedAllergies = exists
-        ? prev.safety.allergies.filter(a => a !== allergen)
-        : [...prev.safety.allergies, allergen];
-      return {
-        ...prev,
-        safety: {
-          ...prev.safety,
-          allergies: updatedAllergies
-        }
-      };
-    });
-  };
-
-  const toggleCuisine = (cuisine: CountryCuisine) => {
-    recordTap(`Toggled cuisine preference: ${cuisine}`);
-    setUserProfile(prev => {
-      const exists = prev.preferences.explicitCuisines.includes(cuisine);
-      const updated = exists
-        ? prev.preferences.explicitCuisines.filter(c => c !== cuisine)
-        : [...prev.preferences.explicitCuisines, cuisine];
-      return {
-        ...prev,
-        preferences: {
-          ...prev.preferences,
-          explicitCuisines: updated
-        }
-      };
-    });
-  };
-
-  const setSpicePreference = (spice: SpiceLevel) => {
-    recordTap(`Changed spice preference to ${spice}`);
-    setUserProfile(prev => ({
-      ...prev,
-      preferences: {
-        ...prev.preferences,
-        preferredSpiceLevel: spice
-      }
-    }));
-  };
-
-  const resetPreferencesToDefault = () => {
-    setUserProfile(INITIAL_USER_PROFILE);
-    setSkipCount(0);
-  };
-
-  // Cart operations
-  const addToCart = (meal: Meal, customizations: CustomizationOption[] = [], instructions?: string) => {
-    recordTap(`Added ${meal.name} to cart`);
-    const restaurant = allRestaurants.find(r => r.id === meal.restaurantId) || allRestaurants[0];
-    const basePrice = currentLocation.currency === 'NGN' ? meal.priceNGN : meal.priceGBP;
-    const customDelta = customizations.reduce((acc, c) => acc + (currentLocation.currency === 'NGN' ? c.priceDelta : (c.priceDelta > 20 ? c.priceDelta / 400 : c.priceDelta)), 0);
-    const itemPrice = basePrice + customDelta;
-
-    const newItem: CartItem = {
-      id: `cart_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`,
-      meal,
-      restaurant,
-      quantity: 1,
-      selectedCustomizations: customizations,
-      itemPrice,
-      specialInstructions: instructions
-    };
-
-    setCartItems(prev => [...prev, newItem]);
-    setIsCartOpen(true);
-  };
-
-  const removeFromCart = (cartItemId: string) => {
-    recordTap('Removed item from cart');
-    setCartItems(prev => prev.filter(item => item.id !== cartItemId));
-  };
-
-  const updateCartQuantity = (cartItemId: string, delta: number) => {
-    recordTap('Updated cart quantity');
-    setCartItems(prev => {
-      return prev.map(item => {
-        if (item.id === cartItemId) {
-          const newQty = item.quantity + delta;
-          return newQty > 0 ? { ...item, quantity: newQty } : null;
-        }
-        return item;
-      }).filter(Boolean) as CartItem[];
-    });
-  };
-
-  const clearCart = () => {
-    setCartItems([]);
-  };
-
-  const cartSubtotal = useMemo(() => {
-    return cartItems.reduce((acc, item) => acc + (item.itemPrice * item.quantity), 0);
-  }, [cartItems]);
-
-  const cartDeliveryFee = useMemo(() => {
-    if (cartItems.length === 0) return 0;
-    const primaryRest = cartItems[0].restaurant;
-    return currentLocation.currency === 'NGN' ? primaryRest.deliveryFeeNGN : primaryRest.deliveryFeeGBP;
-  }, [cartItems, currentLocation]);
-
-  const cartServiceFee = useMemo(() => {
-    if (cartItems.length === 0) return 0;
-    return currentLocation.currency === 'NGN' ? 250 : 0.99;
-  }, [cartItems, currentLocation]);
-
-  const cartTotal = useMemo(() => {
-    if (cartItems.length === 0) return 0;
-    return cartSubtotal + cartDeliveryFee + cartServiceFee;
-  }, [cartSubtotal, cartDeliveryFee, cartServiceFee]);
-
-  // Order Placement
-  const placeOrder = (fulfillmentMethod: 'delivery' | 'pickup'): Order => {
-    recordTap(`Placed Order (${fulfillmentMethod})`);
-    const primaryRest = cartItems[0]?.restaurant || allRestaurants[0];
-    const orderNumber = `ORD-${Math.floor(100000 + Math.random() * 900000)}`;
-
-    const newOrder: Order = {
-      id: `order_${Date.now()}`,
-      orderNumber,
-      items: [...cartItems],
-      restaurantId: primaryRest.id,
-      restaurantName: primaryRest.name,
-      fulfillmentMethod,
-      deliveryAddress: currentLocation,
-      subtotal: cartSubtotal,
-      deliveryFee: fulfillmentMethod === 'delivery' ? cartDeliveryFee : 0,
-      serviceFee: cartServiceFee,
-      total: cartSubtotal + (fulfillmentMethod === 'delivery' ? cartDeliveryFee : 0) + cartServiceFee,
-      currency: currentLocation.currency,
-      status: 'confirmed',
-      createdAt: new Date().toISOString(),
-      estimatedDeliveryTime: `${primaryRest.estimatedDeliveryMin}–${primaryRest.estimatedDeliveryMax} mins`,
-      driverName: 'Emmanuel O.',
-      driverPhone: '+234 802 443 1928'
-    };
-
-    // Update behavioral signals: record ordered meal IDs
-    cartItems.forEach(item => {
-      setUserProfile(prev => {
-        const existingIdx = prev.behavior.orderedMealIds.findIndex(o => o.mealId === item.meal.id);
-        const updatedList = [...prev.behavior.orderedMealIds];
-        if (existingIdx >= 0) {
-          updatedList[existingIdx].count += item.quantity;
-          updatedList[existingIdx].lastOrderedAt = new Date().toISOString();
-        } else {
-          updatedList.push({
-            mealId: item.meal.id,
-            count: item.quantity,
-            lastOrderedAt: new Date().toISOString()
-          });
-        }
-        return {
-          ...prev,
-          behavior: {
-            ...prev.behavior,
-            orderedMealIds: updatedList
-          }
-        };
-      });
-    });
-
-    setOrders(prev => [newOrder, ...prev]);
-    setActiveOrder(newOrder);
-    setCartItems([]);
-    setIsCheckoutOpen(false);
-    setIsCartOpen(false);
-
-    return newOrder;
-  };
-
-  const submitOrderRating = (
-    orderId: string, 
-    foodRating: number, 
-    restaurantRating: number, 
-    deliveryRating: number, 
-    feedbackTags: string[]
-  ) => {
-    recordTap('Submitted feedback rating');
-    setOrders(prev => prev.map(ord => {
-      if (ord.id === orderId) {
-        return {
-          ...ord,
-          ratingSubmitted: {
-            foodRating,
-            restaurantRating,
-            deliveryRating,
-            feedbackTags,
-            timestamp: new Date().toISOString()
-          }
-        };
-      }
-      return ord;
-    }));
-
-    if (activeOrder && activeOrder.id === orderId) {
-      setActiveOrder(prev => prev ? {
-        ...prev,
-        ratingSubmitted: {
-          foodRating,
-          restaurantRating,
-          deliveryRating,
-          feedbackTags,
-          timestamp: new Date().toISOString()
-        }
-      } : null);
-
-      // Apply rating signal to behavioral model
-      activeOrder.items.forEach(item => {
-        setUserProfile(prev => ({
-          ...prev,
-          behavior: {
-            ...prev.behavior,
-            ratedMeals: [
-              ...prev.behavior.ratedMeals.filter(r => r.mealId !== item.meal.id),
-              {
-                mealId: item.meal.id,
-                rating: foodRating,
-                feedback: feedbackTags,
-                timestamp: new Date().toISOString()
-              }
-            ]
-          }
-        }));
-      });
-    }
-  };
-
-  const cancelActiveOrder = (orderId: string) => {
-    recordTap('Cancelled active order');
-    setActiveOrder(null);
-    setOrders(prev => prev.filter(o => o.id !== orderId));
-  };
-
-  const updateOrderStatus = (orderId: string, status: OrderStatus) => {
-    recordTap(`Updated Order Status to ${status}`);
-    setOrders(prev => prev.map(ord => {
-      if (ord.id === orderId) {
-        return { ...ord, status };
-      }
-      return ord;
-    }));
-    if (activeOrder && activeOrder.id === orderId) {
-      setActiveOrder(prev => prev ? { ...prev, status } : null);
-    }
-  };
-
-  // Merchant Portal Handlers & Stock Management
-  const toggleMealAvailability = (mealId: string) => {
-    recordTap(`Toggled meal availability`);
-    setAllMeals(prev => prev.map(m => {
-      if (m.id === mealId) {
-        const nextState = !m.isAvailable;
-        return { 
-          ...m, 
-          isAvailable: nextState,
-          // If making available from 0 stock, give standard 20 portions
-          stockCount: nextState && (!m.stockCount || m.stockCount <= 0) ? 20 : m.stockCount
-        };
-      }
-      return m;
-    }));
-  };
-
-  const updateMealStock = (mealId: string, countOrDelta: number, isAbsolute: boolean = false) => {
-    recordTap(`Updated stock for dish`);
-    setAllMeals(prev => prev.map(m => {
-      if (m.id === mealId) {
-        const currentStock = m.stockCount ?? 20;
-        const newStock = Math.max(0, isAbsolute ? countOrDelta : currentStock + countOrDelta);
-        return {
-          ...m,
-          stockCount: newStock,
-          isAvailable: newStock > 0
-        };
-      }
-      return m;
-    }));
-  };
-
-  const batchStockUpMeals = (restaurantId: string, defaultCount: number = 30) => {
-    recordTap(`Batch stocked up all dishes for restaurant`);
-    setAllMeals(prev => prev.map(m => {
-      if (m.restaurantId === restaurantId) {
-        return {
-          ...m,
-          stockCount: defaultCount,
-          isAvailable: true
-        };
-      }
-      return m;
-    }));
-  };
-
-  const toggleRestaurantOpenStatus = (restaurantId: string) => {
-    recordTap(`Toggled restaurant open/close status`);
-    setAllRestaurants(prev => prev.map(r => {
-      if (r.id === restaurantId) {
-        return { ...r, isOpen: !r.isOpen };
-      }
-      return r;
-    }));
-  };
-
-  const toggleOrderAcceptanceMode = (restaurantId: string) => {
-    recordTap(`Toggled auto/manual acceptance mode`);
-    setAllRestaurants(prev => prev.map(r => {
-      if (r.id === restaurantId) {
-        return { 
-          ...r, 
-          orderAcceptanceMode: r.orderAcceptanceMode === 'auto' ? 'manual' : 'auto' 
-        };
-      }
-      return r;
-    }));
-  };
-
-  const updateRestaurantDetails = (restaurantId: string, updates: Partial<Restaurant>) => {
-    recordTap(`Updated restaurant details`);
-    setAllRestaurants(prev => prev.map(r => {
-      if (r.id === restaurantId) {
-        return { ...r, ...updates };
-      }
-      return r;
-    }));
-  };
+  const merchantRestaurants = useMemo(() => {
+    return allRestaurants;
+  }, [allRestaurants]);
 
   return (
     <AppContext.Provider
@@ -796,6 +865,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         currentLocation,
         selectLocation,
         addSavedLocation,
+        deleteSavedLocation,
+        setDefaultLocation,
         searchRadiusKm,
         setSearchRadiusKm,
         mealPeriod,
@@ -825,8 +896,6 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         updateSafetyNotes,
         resetPreferencesToDefault,
         sendCourierMessage,
-        deleteSavedLocation,
-        setDefaultLocation,
         selectedMeal,
         setSelectedMeal,
         isCartOpen,
@@ -859,7 +928,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         updateOrderStatus,
         activeMerchantRestaurantId,
         setActiveMerchantRestaurantId,
-        merchantRestaurants: allRestaurants,
+        merchantRestaurants,
         toggleMealAvailability,
         updateMealStock,
         batchStockUpMeals,
@@ -870,8 +939,13 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         recordTap,
         resetTapCount,
         recentTapLogs,
+        loginWithEmail,
+        signUpWithEmail,
+        loginWithGoogle,
+        logoutUser,
         allMeals,
-        allRestaurants
+        allRestaurants,
+        isLoadingData
       }}
     >
       {children}
